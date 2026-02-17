@@ -39,76 +39,88 @@ def is_greeting(query: str, threshold: float = 0.75) -> bool:
     return np.max(similarities) >= threshold
 
 
-def run_pipeline(url, query):  # returns the text
-    # first step is to get the video id of the url
+def run_pipeline(url, query, progress_callback=None):  # returns the text
+    def update_status(step, message):
+        """Helper to call progress callback if provided"""
+        if progress_callback:
+            progress_callback(step, message)
+    
+    # Step 1: Extract video ID
+    update_status(1, "Extracting video ID...")
     video_id = extract_video_id(url)
-    if video_id is not None:
-        # first we must understand the query and basis on that return the answer
-        # if the query is basic greeting find the query_embedding semantic meaning to determine this
-        # then reply normally like hi my name is professional assitant etc etc how can i assist you today ?
+    
+    if video_id is None:
+        return "No video id is found Please open video then copy the link from the url"
+    
+    # Step 2: Check if greeting
+    update_status(2, "Analyzing query...")
+    greeting = is_greeting(query)
+    
+    if greeting:
+        update_status(3, "Generating greeting response...")
+        greeting_prompt = ChatPromptTemplate.from_template("""
+        You are a friendly, professional YouTube video summarizer .
 
-        greeting = is_greeting(query)
+        The user has greeted you with:
+        "{query}"
 
-        if greeting:
-            greeting_prompt = ChatPromptTemplate.from_template("""
-            You are a friendly, professional YouTube video summarizer .
+        Respond naturally and politely.
+        Briefly introduce yourself and ask how you can help with the video.
+        Keep the response short and conversational.
+        """)
+        greeting_chain = greeting_prompt | CHAT_MODEL | StrOutputParser()
+        return greeting_chain.invoke({"query": query})
+    
+    # Step 3: Get transcript
+    update_status(4, "Fetching video transcript...")
+    transcripts_text = get_transcript(video_id)
 
-            The user has greeted you with:
-            "{query}"
+    if transcripts_text in "please use the english video for getting summarisation".lower():
+        return "please use the english video for getting summarisation"
+    
+    # Step 4: Split text into chunks
+    update_status(5, "Splitting transcript into chunks...")
+    splitter_text = RecursiveCharacterTextSplitter(
+        chunk_size=1000,
+        chunk_overlap=150,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+    chunks = splitter_text.split_text(transcripts_text)
+    
+    # Step 5: Create or load vector store
+    update_status(6, "Creating/Loading vector database...")
+    vector_store = get_or_create_chroma_store(chunks=chunks, video_id=video_id)
+    
+    # Step 6: Search for similar documents
+    update_status(7, "Searching for relevant content...")
+    docs = vector_store.similarity_search(query=query, k=2)
+    
+    # Step 7: Build context
+    update_status(8, "Building context...")
+    context = "\n\n".join(doc.page_content for doc in docs)
+    
+    # Step 8: Generate answer
+    update_status(9, "Generating AI response...")
+    prompt_template = ChatPromptTemplate.from_template("""
+    You are a professional YouTube video analysis assistant.
 
-            Respond naturally and politely.
-            Briefly introduce yourself and ask how you can help with the video.
-            Keep the response short and conversational.
-            """)
-            greeting_chain = greeting_prompt | CHAT_MODEL | StrOutputParser()
+    Context (from video transcript):
+    {context}
 
-            return greeting_chain.invoke({"query": query})
+    User Question:
+    {question}
 
-        if not greeting:
-            # then what we will do is to get the transcriptions out of the video id using the library youtube transcript api
-            transcripts_text = get_transcript(video_id)
+    Rules:
+    - Answer strictly using the transcript context.
+    - Do not hallucinate.
+    - If insufficient information exists, clearly say so.
+    - Keep the response structured and concise.
+    - Use bullet points where helpful.
 
-            # step 1 first lets use the chunnker to divide the texts in smaller parts
-            splitter_text = RecursiveCharacterTextSplitter(
-                chunk_size=1000,
-                chunk_overlap=150,
-                separators=["\n\n", "\n", ". ", " ", ""],
-            )
-
-            chunks = splitter_text.split_text(transcripts_text)
-
-            # step 2 get or create the chroma vector db
-            vector_store = get_or_create_chroma_store(chunks=chunks, video_id=video_id)
-
-            # step 3 reterivers  next is the reterival based upon query
-            docs = vector_store.similarity_search(query=query, k=2)
-
-            # step 4 build context
-            context = "\n\n".join(doc.page_content for doc in docs)
-
-            # step 5 prompt generation
-            prompt_template = ChatPromptTemplate.from_template("""
-            You are a professional YouTube video analysis assistant.
-
-            Context (from video transcript):
-            {context}
-
-            User Question:
-            {question}
-
-            Rules:
-            - Answer strictly using the transcript context.
-            - Do not hallucinate.
-            - If insufficient information exists, clearly say so.
-            - Keep the response structured and concise.
-            - Use bullet points where helpful.
-
-            Answer:
-            """)
-
-            rag_chain = prompt_template | CHAT_MODEL | StrOutputParser()
-
-            answer = rag_chain.invoke({"context": context, "question": query})
-            return answer
-
-    return "No video id is found Please open video then copy the link from the url"
+    Answer:
+    """)
+    
+    rag_chain = prompt_template | CHAT_MODEL | StrOutputParser()
+    answer = rag_chain.invoke({"context": context, "question": query})
+    
+    return answer
